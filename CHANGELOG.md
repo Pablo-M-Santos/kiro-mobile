@@ -4,6 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## 2026-12-17
 
+- fix: improve viewport handling and layout for better mobile compatibility
 - chore(scripts): adiciona scripts auxiliares
 
 ## 2026-02-15
