@@ -6,6 +6,7 @@
  */
 
 import express from 'express';
+import compression from 'compression';
 import { createServer } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { fileURLToPath } from 'url';
@@ -13,11 +14,15 @@ import { dirname, join } from 'path';
 
 // Services
 import { fetchCDPTargets, connectToCDP } from './services/cdp.js';
-import { captureMetadata, captureCSS, captureSnapshot, captureEditor } from './services/snapshot.js';
+import { captureMetadata, captureCSS, captureSnapshot, captureEditor, captureAgentState } from './services/snapshot.js';
+import { initPush, getPublicKey, addSubscription, removeSubscription, sendPush, subscriptionCount } from './services/push.js';
+import { observe as observeAgent, forget as forgetAgent } from './services/notifier.js';
 
 // Utils
 import { generateId, computeHash } from './utils/hash.js';
 import { getLocalIP } from './utils/network.js';
+import { startTailscaleServe } from './utils/tailscale.js';
+import qrcode from 'qrcode-terminal';
 import {
   CDP_PORTS,
   DISCOVERY_INTERVAL_ACTIVE,
@@ -38,8 +43,20 @@ import {
   validateSession,
   getLoginPageHTML,
   verifyOTP,
-  getRateLimitStatus
+  getRateLimitStatus,
+  configureSessionCookie,
+  setSessionCookie,
+  parseSessionCookie
 } from './middleware/auth.js';
+import {
+  initDevices,
+  isPersistent as devicesPersistent,
+  listDevices,
+  revokeDevice,
+  revokeAllDevices,
+  onDevicesRemoved,
+  DEVICES_FILE
+} from './services/devices.js';
 
 // Routes
 import { createApiRouter } from './routes/api.js';
@@ -53,8 +70,68 @@ const __dirname = dirname(__filename);
 
 const PORT = process.env.PORT || 3000;
 const NO_AUTH = process.argv.includes('--no-auth');
+const NO_QR = process.argv.includes('--no-qr');
+const USE_TAILSCALE = process.argv.includes('--tailscale');
+const NO_PUSH = process.argv.includes('--no-push');
+
+if (USE_TAILSCALE && NO_AUTH) {
+  console.error('--tailscale cannot be combined with --no-auth.');
+  process.exit(1);
+}
+// =============================================================================
+// Device management commands (edit the registry and exit, no server started)
+// =============================================================================
+
+function argValue(flag) {
+  const i = process.argv.indexOf(flag);
+  return i >= 0 ? process.argv[i + 1] : undefined;
+}
+
+if (process.argv.some(a => a === '--devices' || a === '--revoke' || a === '--revoke-all')) {
+  initDevices({ persist: true, watch: false });
+  if (process.argv.includes('--revoke-all')) {
+    console.log(`${revokeAllDevices()} aparelho(s) removido(s). Eles vão precisar do código de acesso de novo.`);
+  } else if (process.argv.includes('--revoke')) {
+    const id = argValue('--revoke');
+    if (!id) { console.error('Uso: node src/server.js --revoke <id>   (veja os ids com --devices)'); process.exit(1); }
+    if (!revokeDevice(id)) { console.error(`Aparelho "${id}" não encontrado. Veja os ids com --devices.`); process.exit(1); }
+    console.log(`Aparelho ${id} removido. Se o bridge estiver rodando, o acesso é cortado em até 1 segundo.`);
+  } else {
+    const list = listDevices();
+    if (!list.length) console.log('Nenhum aparelho pareado.');
+    for (const d of list) {
+      const fmt = (iso) => new Date(iso).toLocaleString('pt-BR');
+      console.log(`${d.id}  ${d.name.padEnd(22)}  pareado: ${fmt(d.createdAt)}  último uso: ${fmt(d.lastSeenAt)}`);
+    }
+    console.log(`\nArquivo: ${DEVICES_FILE}`);
+  }
+  process.exit(0);
+}
+
+// With Tailscale the app is only reachable through the HTTPS proxy on localhost
+const HOST = USE_TAILSCALE ? '127.0.0.1' : '0.0.0.0';
+let tailscaleServe = null;
+
+// Web Push (notifications when an agent finishes)
+let pushEnabled = false;
+if (!NO_PUSH) {
+  try {
+    initPush();
+    pushEnabled = true;
+  } catch (err) {
+    console.error(`[Push] Disabled: ${err.message}`);
+  }
+}
 
 // Configure authentication
+// Paired devices persist only over HTTPS (Tailscale): a long-lived cookie must not travel over plain HTTP.
+initDevices({ persist: USE_TAILSCALE && !NO_AUTH });
+configureSessionCookie({
+  secure: USE_TAILSCALE,
+  // Persistent: no expiry by design; 400 days is the maximum browsers accept, renewed while in use.
+  // LAN: the token dies on restart anyway; 30 days just keeps it across closing the browser.
+  maxAge: (devicesPersistent() ? 400 : 30) * 24 * 60 * 60 * 1000
+});
 setAuthEnabled(!NO_AUTH);
 if (!NO_AUTH) {
   generateOTP();
@@ -159,6 +236,7 @@ async function discoverTargets() {
             cdp.ws.on('close', () => {
               console.log(`[Discovery] Cascade disconnected: ${cascadeId}`);
               cascades.delete(cascadeId);
+              forgetAgent(cascadeId);
               broadcastCascadeList();
               adjustDiscoveryInterval(true);
             });
@@ -188,6 +266,7 @@ async function discoverTargets() {
         console.debug(`[Discovery] Error closing cascade ${cascadeId}: ${e.message}`);
       }
       cascades.delete(cascadeId);
+      forgetAgent(cascadeId);
       broadcastCascadeList();
     }
   }
@@ -225,6 +304,15 @@ async function pollSnapshots() {
       const metadata = await captureMetadata(cdp);
       cascade.metadata.chatTitle = metadata.chatTitle || cascade.metadata.chatTitle;
       cascade.metadata.isActive = metadata.isActive;
+
+      // Agent finished? (Working bar gone for a few seconds)
+      if (pushEnabled) {
+        const agent = await captureAgentState(cdp);
+        if (agent.available) {
+          const duration = observeAgent(cascadeId, agent.busy);
+          if (duration !== null) notifyTaskFinished(cascade, duration);
+        }
+      }
 
       // Capture chat snapshot
       const snapshot = await captureSnapshot(cdp);
@@ -345,10 +433,48 @@ function broadcastCascadeList() {
 }
 
 // =============================================================================
+// Notifications
+// =============================================================================
+
+function formatDuration(ms) {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  return `${m}min ${s % 60}s`;
+}
+
+// True if some phone has the bridge page open and visible: it already sees the result live
+function anyClientVisible() {
+  if (!wss) return false;
+  for (const client of wss.clients) {
+    if (client.readyState === WebSocket.OPEN && client.kmbVisible) return true;
+  }
+  return false;
+}
+
+async function notifyTaskFinished(cascade, durationMs) {
+  if (subscriptionCount() === 0) return;
+  if (anyClientVisible()) {
+    console.log('[Push] Task finished, app is open on screen: notification skipped');
+    return;
+  }
+  const where = cascade.metadata?.chatTitle || cascade.metadata?.windowTitle || 'Kiro';
+  const r = await sendPush({
+    title: 'Kiro: tarefa concluída',
+    body: `${where.slice(0, 80)} (${formatDuration(durationMs)})`,
+    tag: `kmb-${cascade.id}`,
+    url: '/'
+  });
+  console.log(`[Push] Task finished: sent ${r.sent}, failed ${r.failed}`);
+}
+
+// =============================================================================
 // Express App Setup
 // =============================================================================
 
 const app = express();
+// Chat snapshots are ~50-100 KB of HTML re-sent on every change; gzip cuts that roughly 8x
+app.use(compression());
 app.use(express.json({ limit: '1mb' })); // Limit request body size
 
 // Disable caching for development - ensures latest code is always served
@@ -365,17 +491,12 @@ app.get('/auth/login', (req, res) => {
 });
 
 app.post('/auth/verify', (req, res) => {
-  const { otp } = req.body;
-  const result = verifyOTP(otp);
+  const { otp } = req.body || {};
+  const result = verifyOTP(otp, req.headers['user-agent']);
 
   if (result.success) {
-    // Set HttpOnly session cookie (no Secure flag — this is HTTP-only LAN tool)
-    res.cookie('kmb_session', result.token, {
-      httpOnly: true,
-      sameSite: 'strict',
-      path: '/'
-    });
-    console.log(`[Auth] Device authenticated successfully`);
+    setSessionCookie(res, result.token);
+    console.log(`[Auth] Device paired: ${result.device.id} (${result.device.name})${devicesPersistent() ? '' : ' [until restart]'}`);
     res.json({ success: true });
   } else {
     console.log(`[Auth] Failed attempt: ${result.error}`);
@@ -388,9 +509,7 @@ app.post('/auth/verify', (req, res) => {
 });
 
 app.get('/auth/status', (req, res) => {
-  const cookie = req.headers.cookie || '';
-  const match = cookie.match(/(?:^|;\s*)kmb_session=([a-f0-9]{64})(?:;|$)/);
-  const token = match ? match[1] : null;
+  const token = parseSessionCookie(req.headers.cookie);
   const rateLimit = getRateLimitStatus();
   res.json({
     authenticated: token ? validateSession(token) : false,
@@ -403,6 +522,30 @@ app.get('/auth/status', (req, res) => {
 
 // Authentication gate — all routes below require valid session
 app.use(authMiddleware);
+
+// Web Push routes (authenticated)
+app.get('/push/key', (req, res) => {
+  if (!pushEnabled) return res.status(503).json({ error: 'Push disabled on server' });
+  res.json({ publicKey: getPublicKey() });
+});
+
+app.post('/push/subscribe', async (req, res) => {
+  if (!pushEnabled) return res.status(503).json({ error: 'Push disabled on server' });
+  const result = addSubscription(req.body?.subscription);
+  if (!result.ok) return res.status(400).json({ error: result.error });
+  console.log(`[Push] Device subscribed (${subscriptionCount()} total)`);
+  // Page reload re-syncs silently; a new activation gets a confirmation notification
+  if (req.body?.silent === true) return res.json({ success: true });
+  const r = await sendPush({ title: 'Kiro Remote', body: 'Notificações ativadas. Você será avisado quando o agente terminar.', tag: 'kmb-welcome', url: '/' }, result.sub);
+  res.json({ success: true, delivered: r.sent === 1 });
+});
+
+app.post('/push/unsubscribe', (req, res) => {
+  const endpoint = req.body?.endpoint;
+  if (typeof endpoint !== 'string') return res.status(400).json({ error: 'Missing endpoint' });
+  removeSubscription(endpoint);
+  res.json({ success: true });
+});
 
 app.use(express.static(join(__dirname, 'public')));
 
@@ -428,6 +571,8 @@ wss.on('connection', (ws, req) => {
   }
 
   console.log(`[WebSocket] Client connected from ${clientIP}`);
+  // Remember the token so the socket can be closed if this device is revoked
+  ws.kmbToken = parseSessionCookie(req.headers.cookie);
 
   // Send cascade list on connect
   const cascadeList = Array.from(cascades.values()).map(c => ({
@@ -439,22 +584,85 @@ wss.on('connection', (ws, req) => {
 
   ws.send(JSON.stringify({ type: 'cascade_list', cascades: cascadeList }));
 
+  // The page reports whether it is on screen (used to skip redundant notifications)
+  ws.kmbVisible = false;
+  ws.on('message', (raw) => {
+    if (raw.length > 256) return;
+    try {
+      const msg = JSON.parse(raw.toString());
+      if (msg?.type === 'visibility') ws.kmbVisible = msg.visible === true;
+    } catch { /* ignore malformed */ }
+  });
+
   ws.on('close', () => console.log(`[WebSocket] Client disconnected from ${clientIP}`));
   ws.on('error', (err) => console.error(`[WebSocket] Error from ${clientIP}:`, err.message));
 });
 
-httpServer.listen(PORT, '0.0.0.0', () => {
+// Device revoked from another terminal: close its open connections right away
+onDevicesRemoved(() => {
+  if (!isAuthEnabled()) return;
+  for (const client of wss.clients) {
+    if (!validateSession(client.kmbToken)) {
+      console.log('[Auth] Revoked device disconnected');
+      client.close(4401, 'Unauthorized');
+    }
+  }
+});
+
+function printQR(url) {
+  console.log('Scan with your phone camera:');
+  qrcode.generate(url, { small: true }, (qr) => console.log(qr));
+}
+
+function shutdown() {
+  if (tailscaleServe) tailscaleServe.stop();
+  process.exit(0);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+httpServer.listen(PORT, HOST, async () => {
   const localIP = getLocalIP();
+  let publicUrl = `http://${localIP}:${PORT}`;
+
+  if (USE_TAILSCALE) {
+    try {
+      tailscaleServe = await startTailscaleServe(PORT);
+      publicUrl = tailscaleServe.url;
+    } catch (err) {
+      console.error(`[Tailscale] ${err.message}`);
+      process.exit(1);
+    }
+  }
+
   console.log('');
   console.log('Kiro Mobile Bridge');
   console.log('─────────────────────');
   console.log(`Local:   http://localhost:${PORT}`);
-  console.log(`Network: http://${localIP}:${PORT}`);
+  console.log(USE_TAILSCALE
+    ? `Tailnet: ${publicUrl} (HTTPS, tailnet only)`
+    : `Network: ${publicUrl}`);
   console.log('');
   if (isAuthEnabled()) {
-    console.log(`\x1b[33m\x1b[1m🔑 Access Code: ${getOTP()}\x1b[0m`);
+    const code = getOTP();
+    if (devicesPersistent()) {
+      const n = listDevices().length;
+      console.log(n
+        ? `📱 ${n} aparelho(s) pareado(s): entram sem código. O código abaixo é para parear um novo.`
+        : '📱 Nenhum aparelho pareado ainda. Use o código abaixo uma vez; o aparelho fica pareado.');
+      console.log('   Gerenciar: node src/server.js --devices | --revoke <id> | --revoke-all');
+    } else {
+      console.log('ℹ️  Modo rede local: o login vale até o servidor reiniciar (use --tailscale para manter).');
+    }
     console.log('');
-    console.log('Enter this code on your device to connect.');
+    console.log(`\x1b[33m\x1b[1m🔑 Access Code: ${code}\x1b[0m`);
+    console.log('');
+    if (NO_QR) {
+      console.log('Enter this code on your device to connect.');
+    } else {
+      printQR(`${publicUrl}/auth/login?code=${code}`);
+      console.log('Or open the URL above and enter the code manually.');
+    }
   } else {
     console.log('Auth disabled (--no-auth). Open the Network URL on your phone.');
   }
