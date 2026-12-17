@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2026-12-17
+
+- chore(scripts): adiciona scripts auxiliares
+
 ## 2026-02-15
 
 - feat: enhance OTP authentication with rate limiting and lockout mechanism
