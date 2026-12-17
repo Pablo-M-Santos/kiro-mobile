@@ -8,6 +8,8 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>Kiro Mobile Bridge</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="https://unpkg.com/@vscode/codicons@0.0.35/dist/codicon.css">
   <style>
     /* =============================================================================
@@ -80,6 +82,19 @@
     .status-dot.disconnected {
       background: #f44336;
     }
+    .notify-btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: none;
+      border: none;
+      color: #777;
+      padding: 8px;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .notify-btn[hidden] { display: none; }
+    .notify-btn.on { color: #a87cf0; }
 
     .nav-tabs {
       display: flex;
@@ -922,6 +937,9 @@
           <span>Tasks</span>
         </div>
       </div>
+      <button class="notify-btn" id="notifyBtn" type="button" aria-label="Notificações" title="Notificações" hidden>
+        <span class="codicon codicon-bell"></span>
+      </button>
       <div class="status">
         <span class="status-dot" id="statusDot"></span>
       </div>
@@ -1021,6 +1039,12 @@
     };
     let cascades = [], selectedCascadeId = null, currentStyles = null;
     let isTypingInKiroInput = false, activePanel = 'chat';
+    // Updates that arrive while rendering/typing are queued instead of dropped
+    let pendingUpdate = null, queuedRender = null, snapshotSeq = 0;
+    const CHAT_SCROLL_SELECTOR = '.session-view-content, .overflow-y-auto, [class*="scroll"]';
+    function getChatScroller(root) {
+      return root.querySelector('.session-view-content') || root.querySelector('.overflow-y-auto, [class*="scroll"]');
+    }
     let lastSuccessfulSnapshot = null, navigationPending = false;
     let workspaceFiles = [], fileTreeOpen = false, expandedFolders = new Set();
     let updateDebounceTimer = null, isRendering = false;
@@ -1107,9 +1131,19 @@
       // Session cookie is automatically sent with the WebSocket upgrade request
       ws = new WebSocket(`${protocol}//${window.location.host}`);
 
-      ws.onopen = () => { setStatus('connected'); reconnectAttempts = 0; };
+      ws.onopen = () => {
+        setStatus('connected'); reconnectAttempts = 0;
+        reportVisibility();
+        // Anything that changed while disconnected was missed: reload the current panel
+        if (selectedCascadeId) scheduleUpdate(activePanel, selectedCascadeId);
+      };
       ws.onmessage = (e) => { try { handleMessage(JSON.parse(e.data)); } catch (err) { } };
-      ws.onclose = () => { setStatus('disconnected'); scheduleReconnect(); };
+      ws.onclose = (e) => {
+        setStatus('disconnected');
+        // 4401 = not (or no longer) authorized, e.g. device revoked: reconnecting won't help
+        if (e.code === 4401) { window.location.href = '/auth/login'; return; }
+        scheduleReconnect();
+      };
       ws.onerror = () => { };
     }
 
@@ -1126,12 +1160,39 @@
         if (!selectedCascadeId && cascades.length > 0) selectCascade(cascades[0].id);
       } else if (data.type === 'snapshot_update' && data.cascadeId === selectedCascadeId) {
         const panel = data.panel || 'chat';
-        if (!isTypingInKiroInput && panel === activePanel && !isRendering) {
-          if (updateDebounceTimer) clearTimeout(updateDebounceTimer);
-          updateDebounceTimer = setTimeout(() => fetchPanelContent(panel, data.cascadeId, true), 50);
-        }
+        if (panel === activePanel) scheduleUpdate(panel, data.cascadeId);
       }
     }
+
+    // Debounced update. Rendering replaces the whole DOM, so while the user is typing in the
+    // mirrored input (focus would be lost and the keyboard closed) the update is deferred, not dropped.
+    function scheduleUpdate(panel, cascadeId, delay = 50) {
+      pendingUpdate = { panel, cascadeId };
+      if (updateDebounceTimer) return;
+      updateDebounceTimer = setTimeout(() => {
+        updateDebounceTimer = null;
+        const u = pendingUpdate;
+        if (!u) return;
+        if (isTypingInKiroInput) { scheduleUpdate(u.panel, u.cascadeId, 300); return; }
+        pendingUpdate = null;
+        fetchPanelContent(u.panel, u.cascadeId, true);
+      }, delay);
+    }
+
+    // Phone browsers suspend tabs; refresh as soon as the page is visible again
+    // Tell the server whether this page is on screen (it skips notifications while you are watching)
+    function reportVisibility() {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'visibility', visible: document.visibilityState === 'visible' }));
+      }
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      reportVisibility();
+      if (document.visibilityState !== 'visible') return;
+      if (!ws || ws.readyState >= WebSocket.CLOSING) { reconnectAttempts = 0; if (reconnectTimeout) clearTimeout(reconnectTimeout); connect(); }
+      else if (ws.readyState === WebSocket.OPEN && selectedCascadeId) scheduleUpdate(activePanel, selectedCascadeId);
+    });
 
     function selectCascade(cascadeId) {
       selectedCascadeId = cascadeId;
@@ -1167,7 +1228,9 @@
 
     async function fetchChatSnapshot(cascadeId, isUpdate = false) {
       try {
+        const seq = ++snapshotSeq;
         const r = await fetch(`/snapshot/${cascadeId}`);
+        if (seq !== snapshotSeq) return; // a newer request superseded this one
         if (!r.ok) {
           if (navigationPending) { setTimeout(() => fetchChatSnapshot(cascadeId, isUpdate), 200); return; }
           if (r.status === 404) showLoading('chat', 'Waiting for snapshot...');
@@ -1642,6 +1705,18 @@
           position: relative !important;
         }
         
+        /* Single scroll: Kiro's #root is sized to the full viewport (100vh), which is taller than
+           the panel (viewport minus the tab bar) and creates an outer scrollbar that pushes the
+           message box off-screen. Fit it to the panel; only .session-view-content scrolls. */
+        #chatContent {
+          overflow: hidden !important;
+        }
+        #chatContent > #root,
+        #chatContent > #root > .session-manager-root {
+          height: 100% !important;
+          max-height: 100% !important;
+          min-height: 0 !important;
+        }
         #chatContent [style*="position: fixed"], #chatContent [style*="position:fixed"] {
           position: absolute !important;
         }
@@ -1745,6 +1820,60 @@
           flex-wrap: wrap !important;
         }
         
+        /* Chat input inner layout - the broad [class*="chat-input"] rule above matches every
+           child (top-row, bottom-row, file-picker...) and stacks them in a column.
+           These rules restore Kiro's row layout. Higher specificity (id + 2 classes). */
+        #chatContent .chat-input-wrapper .chat-input-top-row {
+          display: flex !important;
+          flex-direction: row !important;
+          align-items: flex-end !important;
+          gap: 8px !important;
+          padding: 0 !important;
+          border-top: none !important;
+        }
+        #chatContent .chat-input-wrapper .chat-input-top-row > div:first-child {
+          flex: 1 1 auto !important;
+          min-width: 0 !important;
+        }
+        #chatContent .chat-input-wrapper .chat-input-content {
+          padding: 4px 0 !important;
+          border-top: none !important;
+          min-height: 24px !important;
+        }
+        #chatContent .chat-input-wrapper .chat-input-bottom-row {
+          display: flex !important;
+          flex-direction: row !important;
+          flex-wrap: wrap !important;
+          align-items: center !important;
+          justify-content: space-between !important;
+          gap: 4px 8px !important;
+          padding: 0 !important;
+          border-top: none !important;
+        }
+        #chatContent .chat-input-wrapper .chat-input-bottom-row-left,
+        #chatContent .chat-input-wrapper .chat-input-bottom-row-right {
+          display: flex !important;
+          flex-direction: row !important;
+          align-items: center !important;
+          gap: 4px !important;
+          padding: 0 !important;
+          border-top: none !important;
+          min-width: 0 !important;
+        }
+        /* Native file input is aria-hidden in Kiro (triggered by the attach button) */
+        #chatContent .chat-input-wrapper .chat-input-file-picker {
+          display: none !important;
+        }
+        #chatContent .chat-input-wrapper .chat-input-visually-hidden {
+          position: absolute !important;
+          width: 1px !important;
+          height: 1px !important;
+          padding: 0 !important;
+          margin: -1px !important;
+          overflow: hidden !important;
+          clip: rect(0, 0, 0, 0) !important;
+          border: 0 !important;
+        }
         /* Context button (# symbol) - FIXED THEME - SCOPED - NON-CLICKABLE */
         #chatContent [class*="context-button"], #chatContent [class*="contextButton"], #chatContent [class*="ContextButton"],
         #chatContent button[aria-label*="context"], #chatContent button[aria-label*="Context"],
@@ -2117,20 +2246,28 @@
       </style>`;
     }
 
+    function finishRender() {
+      isRendering = false;
+      if (queuedRender) {
+        const q = queuedRender; queuedRender = null;
+        renderChatSnapshot(q.snapshot, q.isUpdate);
+      }
+    }
+
     function renderChatSnapshot(snapshot, isUpdate = false) {
-      if (isRendering) return;
+      if (isRendering) { queuedRender = { snapshot, isUpdate }; return; }
       isRendering = true;
 
       // Safety timeout: force reset isRendering after 2 seconds
       const safetyTimeout = setTimeout(() => {
         if (isRendering) {
           console.warn('[Render] Force resetting isRendering flag');
-          isRendering = false;
+          finishRender();
         }
       }, 2000);
 
       try {
-        let innerScrollable = panels.chat.content.querySelector('.overflow-y-auto, [class*="scroll"]');
+        let innerScrollable = getChatScroller(panels.chat.content);
         const hadContent = innerScrollable && innerScrollable.scrollHeight > 100;
         const scrollTop = innerScrollable ? innerScrollable.scrollTop : 0;
         const scrollHeight = innerScrollable ? innerScrollable.scrollHeight : 0;
@@ -2158,7 +2295,7 @@
               // Date patterns are too aggressive and match regular chat timestamps
               const hasHistoryClass = panels.chat.content.querySelector('[class*="history"], [class*="History"], [class*="session-list"], [class*="SessionList"], [class*="conversation-list"], [class*="ConversationList"]');
 
-              panels.chat.content.querySelectorAll('.overflow-y-auto, [class*="scroll"]').forEach(el => {
+              panels.chat.content.querySelectorAll(CHAT_SCROLL_SELECTOR).forEach(el => {
                 const isHistoryContainer = el.matches('[class*="history"], [class*="History"], [class*="session-list"], [class*="SessionList"]') ||
                   el.closest('[class*="history"], [class*="History"], [class*="session-list"], [class*="SessionList"]');
 
@@ -2183,7 +2320,7 @@
               console.error('[Render] Scroll error:', e);
             } finally {
               clearTimeout(safetyTimeout);
-              isRendering = false;
+              finishRender();
             }
           });
         });
@@ -2192,7 +2329,7 @@
       } catch (e) {
         console.error('[Render] Error:', e);
         clearTimeout(safetyTimeout);
-        isRendering = false;
+        finishRender();
       }
     }
 
@@ -3022,7 +3159,7 @@
         await sendClickToKiro(clickInfo);
 
         // Refresh snapshot after click
-        setTimeout(() => fetchChatSnapshot(selectedCascadeId), 150);
+        setTimeout(() => fetchChatSnapshot(selectedCascadeId, true), 150);
       };
 
       content.addEventListener('click', content._globalClickHandler);
@@ -4055,12 +4192,106 @@
       if (e.key === 'Escape' && fileTreeOpen) closeFileTree();
     });
 
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && (!ws || ws.readyState !== WebSocket.OPEN)) connect();
-    });
+    // =============================================================================
+    // Push notifications (agent finished)
+    // =============================================================================
+    const notifyBtn = $('notifyBtn');
+    const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const isStandalone = window.navigator.standalone === true || window.matchMedia('(display-mode: standalone)').matches;
+    let swReg = null;
+
+    function urlB64ToUint8Array(b64) {
+      const padded = (b64 + '='.repeat((4 - b64.length % 4) % 4)).replace(/-/g, '+').replace(/_/g, '/');
+      return Uint8Array.from(atob(padded), c => c.charCodeAt(0));
+    }
+
+    async function postJSON(url, body) {
+      return fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    }
+
+    async function refreshNotifyButton() {
+      const sub = swReg ? await swReg.pushManager.getSubscription() : null;
+      const on = !!sub && Notification.permission === 'granted';
+      notifyBtn.classList.toggle('on', on);
+      notifyBtn.title = on ? 'Notificações ativas (toque para desativar)' : 'Ativar notificações';
+      return sub;
+    }
+
+    async function enableNotifications(existing) {
+      const perm = await Notification.requestPermission();
+      if (perm !== 'granted') {
+        showToast('Permissão negada. Libere as notificações nas configurações do navegador.', 5000);
+        return;
+      }
+      const r = await fetch('/push/key', { headers: { Accept: 'application/json' } });
+      if (!r.ok) { showToast('Notificações desativadas no servidor.', 4000); return; }
+      const key = urlB64ToUint8Array((await r.json()).publicKey);
+      // First registration with the browser's push service can take several seconds
+      showToast('Ativando notificações...', 15000);
+      let sub = existing;
+      try {
+        sub = sub || await swReg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+      } catch (e) {
+        // Old subscription made with another server key: replace it
+        const old = await swReg.pushManager.getSubscription();
+        if (old) await old.unsubscribe();
+        sub = await swReg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+      }
+      const res = await postJSON('/push/subscribe', { subscription: sub.toJSON() });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { showToast(data.error || 'Falha ao ativar notificações.', 5000); return; }
+      showToast(data.delivered ? 'Notificações ativadas' : 'Ativadas, mas o teste não foi entregue. Verifique a internet do computador.', 4000, !!data.delivered);
+    }
+
+    async function toggleNotifications() {
+      try {
+        const sub = await swReg.pushManager.getSubscription();
+        if (sub && Notification.permission === 'granted') {
+          if (!confirm('Desativar notificações neste aparelho?')) return;
+          await postJSON('/push/unsubscribe', { endpoint: sub.endpoint }).catch(() => {});
+          await sub.unsubscribe();
+          showToast('Notificações desativadas', 2500, true);
+        } else {
+          await enableNotifications(sub);
+        }
+      } catch (e) {
+        showToast('Erro nas notificações: ' + e.message, 5000);
+      } finally {
+        refreshNotifyButton();
+      }
+    }
+
+    async function initPushUI() {
+      notifyBtn.hidden = false;
+      if (!window.isSecureContext) {
+        notifyBtn.onclick = () => showToast('Notificações exigem HTTPS: use o endereço do Tailscale (--tailscale).', 6000);
+        return;
+      }
+      if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+        notifyBtn.onclick = () => showToast(isIOS && !isStandalone
+          ? 'No iPhone: toque em Compartilhar, "Adicionar à Tela de Início" e abra pelo ícone.'
+          : 'Este navegador não suporta notificações push.', 7000);
+        return;
+      }
+      try {
+        await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+        // pushManager.subscribe needs an *active* worker; on first visit it is still installing
+        swReg = await navigator.serviceWorker.ready;
+      } catch (e) {
+        notifyBtn.onclick = () => showToast('Não foi possível registrar o service worker: ' + e.message, 6000);
+        return;
+      }
+      const sub = await refreshNotifyButton();
+      // Already subscribed: make sure the server knows this device (e.g. after its config was reset)
+      if (sub && Notification.permission === 'granted') {
+        postJSON('/push/subscribe', { subscription: sub.toJSON(), silent: true }).catch(() => {});
+      }
+      notifyBtn.onclick = toggleNotifications;
+    }
 
     // Initialize
     connect();
+    initPushUI();
   </script>
 </body>
 
