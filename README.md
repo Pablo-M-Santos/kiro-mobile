@@ -1,56 +1,126 @@
 # Kiro Mobile Bridge
 
-A lightweight mobile interface that lets you monitor and control Kiro IDE agent sessions from your phone over LAN, with a live preview of chat, tasks, and code via Chrome DevTools Protocol.
+Acompanhe e controle sessões do agente do **Kiro IDE** pelo celular — de casa, pela rede local, ou de qualquer lugar, via Tailscale.
 
-<img width="1829" height="1065" alt="Untitled design (4)" src="https://github.com/user-attachments/assets/d548c43b-4501-4d66-aed7-ad021a44f9cb" />
+A ponte (bridge) roda no seu computador, conversa com o Kiro pelo **Chrome DevTools Protocol (CDP)** e entrega uma interface mobile com o chat, os arquivos/código e as tasks da sessão, atualizada em tempo real por WebSocket.
 
+<img width="1829" height="1065" alt="Interface mobile do Kiro Mobile Bridge" src="https://github.com/user-attachments/assets/d548c43b-4501-4d66-aed7-ad021a44f9cb" />
 
-## Features
+> **Origem do projeto:** este repositório é um fork/evolução do [kiro-mobile-bridge](https://github.com/4regab/kiro-mobile-bridge), criado por **James Gabriele ([@4regab](https://github.com/4regab))** e publicado sob licença MIT. A base é dele; as melhorias listadas mais abaixo foram desenvolvidas por **Pablo Moreira Santos ([@Pablo-M-Santos](https://github.com/Pablo-M-Santos))**. Este fork não é o projeto original nem o pacote oficial do npm — `npx kiro-mobile-bridge` instala a versão original, sem as melhorias daqui. Para usar esta versão, clone este repositório.
 
-- 📱 Mobile-optimized web interface with tab navigation
-- 🔑 **OTP Authentication** - 6-digit access code generated on server startup
-- 💬 **Chat** - View and send messages to Kiro's agent
-- 📝 **Code** - Browse file explorer and view files with syntax highlighting
-- 📋 **Tasks** - View and navigate Kiro spec task files
-- 🔄 Real-time updates via WebSocket with adaptive polling
+## Quem fez o quê
 
-## Prerequisites
+### Base original — James Gabriele (@4regab)
 
-- **Node.js** 18+ (uses ES modules)
-- **Kiro IDE** 
+- Servidor Node.js que descobre instâncias do Kiro nas portas de depuração (9000–9003, 9222 e 9229) e se conecta via CDP.
+- Interface mobile com navegação por abas: **Chat** (ver e enviar mensagens ao agente), **Código** (explorador de arquivos e editor com destaque de sintaxe) e **Tasks** (arquivos de spec do Kiro).
+- Captura de snapshots da interface do Kiro (chat, editor e tasks) com polling adaptativo e sincronização por hash — só envia atualização quando algo muda.
+- Atualizações em tempo real por WebSocket e injeção de mensagens/cliques na interface do Kiro via CDP.
+- Autenticação por código de acesso (OTP) de 6 dígitos gerado na inicialização, com limite de tentativas e bloqueio temporário, e sessão em cookie `HttpOnly`.
+- Acesso pela rede local (LAN), publicação no npm e a estrutura modular do código descrita abaixo.
 
-## Quick Start
+### Melhorias deste fork — Pablo Moreira Santos (@Pablo-M-Santos)
 
-### 1. Open your target project on Kiro and then close Kiro.
-The bridge needs an workspace session to detect and connect to.
+- **Acesso de fora de casa com Tailscale (`--tailscale`)**: o servidor escuta só em `127.0.0.1` e é publicado com `tailscale serve` em HTTPS (`https://<máquina>.<tailnet>.ts.net:8443`), acessível de qualquer rede onde o celular tenha Tailscale. O cookie de sessão ganha a flag `Secure`.
+- **QR code no terminal**: a URL com o código de acesso é impressa como QR code para entrar sem digitar (`--no-qr` desativa).
+- **App instalável (PWA)**: manifest, service worker e ícones — dá para adicionar à tela inicial do celular e abrir como app.
+- **Notificações push**: toque no sino na barra superior para ser avisado quando o agente termina uma tarefa, mesmo com o app fechado e o celular bloqueado. A detecção usa dois sinais da interface do Kiro (barra "Working" e botão de interromper) com confirmação de ociosidade.
+- **Dispositivos pareados**: no modo Tailscale, digitar o código uma vez pareia o aparelho, que continua logado entre reinicializações da ponte e do Kiro. Dá para listar e revogar dispositivos pela linha de comando.
+- **Configuração persistente** em `~/.config/kiro-mobile-bridge/` (arquivos com permissão `600`): chaves VAPID/assinaturas push e tokens de dispositivos — estes guardados apenas como hash SHA-256.
+- **Inicialização automática no Linux**: scripts que fazem o Kiro sempre abrir com a porta de depuração e sobem a ponte junto com o projeto, incluindo a correção do processo órfão `dconf watch` que segurava a porta 9000 e travava a ponte em "Waiting for Kiro...".
+- **Ajustes de desempenho e sessão**: compressão HTTP, polling de snapshot ocioso mais rápido (800 ms → 400 ms) e cookie `SameSite=Lax` para abrir o app a partir de uma notificação ou do ícone sem perder o login.
 
-### 2. Start Kiro from the terminal to enable CDP
+## Como funciona
 
-Open Kiro with the remote debugging port enabled:
+```
+┌─────────────────┐     CDP      ┌─────────────────┐
+│   Kiro IDE      │◄────────────►│  Bridge Server  │
+│ (portas 9000-   │              │   (porta 3000)  │
+│  9003, 9222...) │              └────────┬────────┘
+└─────────────────┘                       │
+                                     HTTP + WebSocket
+                                          │
+                                 ┌────────▼────────┐
+                                 │  Cliente mobile │
+                                 │   (navegador)   │
+                                 └─────────────────┘
+```
 
-**Run Kiro with debugging port on CMD/Terminal:**
+1. **Descoberta**: o servidor procura instâncias do Kiro nas portas 9000–9003, 9222 e 9229 (intervalo adaptativo: 10 s → 30 s quando estável).
+2. **Conexão**: conecta ao Kiro via WebSocket do CDP.
+3. **Snapshots**: captura chat, editor e tasks com polling adaptativo (200 ms ativo → 400 ms ocioso).
+4. **Mensagens e cliques**: injeta texto e cliques na interface do Kiro via CDP.
+5. **Notificações** (fork): observa o estado do agente e dispara push quando ele fica ocioso após trabalhar.
+
+## Padrão do código
+
+O projeto segue o padrão estabelecido na base original, mantido nas melhorias:
+
+- **Node.js 18+ com ES modules** (`import`/`export`), **sem etapa de build** — é clonar, `npm install` e rodar.
+- **Backend**: Express (HTTP) + `ws` (WebSocket). **Frontend**: HTML/CSS/JS puro (vanilla), otimizado para celular, em um único arquivo autocontido (`src/public/index.html`), sem framework nem bundler.
+- **Arquitetura modular com separação de responsabilidades**: cada serviço cuida de um domínio, rotas ficam separadas da lógica e utilitários são compartilhados.
+- **Convenções**: arquivos em minúsculas com hífen e nome descritivo do domínio (`snapshot.js`, `config-dir.js`); `async/await`; comentários JSDoc nas APIs públicas; constantes de configuração centralizadas em `src/utils/constants.js`.
+- **Scripts de automação em Bash** (`scripts/`), voltados ao Linux, sem tocar em nada fora do diretório do usuário.
+- As decisões de arquitetura e as specs do projeto ficam registradas em `.kiro/` (steering, specs, prompts e hooks do próprio Kiro).
+
+```
+kiro-mobile-bridge/
+├── src/
+│   ├── server.js            # Orquestração: Express + WebSocket + descoberta do Kiro
+│   ├── routes/
+│   │   └── api.js           # Endpoints REST da interface mobile
+│   ├── middleware/
+│   │   └── auth.js          # Código de acesso (OTP), sessão e pareamento
+│   ├── services/
+│   │   ├── cdp.js           # Conexão via Chrome DevTools Protocol
+│   │   ├── snapshot.js      # Captura de chat/editor/tasks e estado do agente
+│   │   ├── click.js         # Cliques em elementos da interface do Kiro
+│   │   ├── message.js       # Injeção de mensagens no chat
+│   │   ├── devices.js       # Dispositivos pareados (fork)
+│   │   ├── push.js          # Notificações Web Push / VAPID (fork)
+│   │   └── notifier.js      # Aviso quando o agente termina (fork)
+│   ├── utils/
+│   │   ├── constants.js     # Portas, intervalos e limites
+│   │   ├── config-dir.js    # Diretório de configuração persistente (fork)
+│   │   ├── tailscale.js     # Publicação HTTPS via Tailscale Serve (fork)
+│   │   ├── hash.js          # Hash para detecção de mudanças
+│   │   ├── network.js       # Detecção do IP local
+│   │   └── security.js      # Validação de entrada, path traversal e XSS
+│   └── public/              # Interface mobile (HTML/CSS/JS) + PWA (fork)
+├── scripts/                 # Automação Linux: launcher, task e subida da ponte (fork)
+├── .kiro/                   # Steering, specs e prompts do projeto
+├── package.json
+└── LICENSE                  # MIT (copyright do autor original)
+```
+
+## Requisitos
+
+- **Node.js 18+**
+- **Kiro IDE**
+- Para acesso de fora de casa e notificações: **Tailscale** instalado no computador e no celular
+
+## Instalação e uso
+
+### 1. Abra o projeto no Kiro e feche o Kiro
+
+A ponte precisa de uma sessão de workspace para detectar e se conectar.
+
+### 2. Inicie o Kiro com a porta de depuração
+
 ```bash
 kiro --remote-debugging-port=9000
 ```
 
-### 3. Run with npx (Recommended)
-
-Start the bridge server inside the Kiro terminal 
+### 3. Clone este fork e suba a ponte
 
 ```bash
-npx kiro-mobile-bridge
-```
-
-#### Alternative: Clone and Run
-
-```bash
-git clone 
-cd kiro-mobile-bridge
+git clone https://github.com/Pablo-M-Santos/kiro-mobile.git
+cd kiro-mobile
 npm install
 npm start
 ```
 
-You'll see output like:
+Você verá algo como:
 
 ```
 Kiro Mobile Bridge
@@ -63,146 +133,128 @@ Network: http://192.168.16.106:3000
 Enter this code on your device to connect.
 ```
 
-### 4. Open on Your Phone
+Junto aparece um QR code com a URL e o código — é só apontar a câmera do celular.
 
-1. Make sure your phone is on the **same WiFi network** as your computer
-2. Open the **Network URL** (e.g., `http://192.168.1.100:3000`) in your phone's browser
-3. Enter the **6-digit access code** shown in the terminal
-4. The interface will connect and show your Kiro session
-5. Use the tabs to switch between Chat, Code, and Tasks panels
+### 4. Abra no celular
 
-> **Note:** The access code is single-use — only one device can authenticate per server session. Restart the server to generate a new code.
+1. No modo rede local, o celular precisa estar no **mesmo Wi-Fi** do computador.
+2. Escaneie o QR code do terminal ou abra a URL **Network** no navegador do celular.
+3. Se pedir, digite o **código de 6 dígitos** exibido no terminal.
+4. Use as abas para navegar entre Chat, Código e Tasks.
 
-#### QR code and remote access (fork additions)
+> No modo rede local (HTTP), o login vale até o servidor reiniciar e nada é gravado em disco. Para manter o aparelho logado entre reinicializações, use o modo Tailscale abaixo.
 
-- **QR code (default):** the terminal prints a QR code with the URL and access code. Scan it with the phone camera to log in without typing. Use `--no-qr` to hide it.
-- **Tailscale (`--tailscale`):** the server listens only on `127.0.0.1` and is published with `tailscale serve` as `https://<machine>.<tailnet>.ts.net:8443`, reachable from any network where the phone runs Tailscale. The session cookie gets the `Secure` flag. Cannot be combined with `--no-auth`. The serve config exists only while the bridge runs.
-  - One-time setup: enable HTTPS/Serve for your tailnet (the bridge prints the link if it is missing) and install Tailscale on the phone.
-  - Change the HTTPS port with `TAILSCALE_HTTPS_PORT` (443, 8443 or 10000).
+## Acesso de fora de casa (Tailscale)
 
 ```bash
-npx kiro-mobile-bridge --tailscale
+node src/server.js --tailscale
 ```
 
-#### Auto-start with Kiro (Linux, fork addition)
+- O servidor escuta apenas em `127.0.0.1` e é publicado com `tailscale serve` como `https://<máquina>.<tailnet>.ts.net:8443`, alcançável de qualquer rede onde o celular rode Tailscale. A configuração do Serve existe só enquanto a ponte roda.
+- Configuração única: habilite HTTPS/Serve na sua tailnet (a ponte imprime o link se faltar) e instale o Tailscale no celular.
+- A porta HTTPS pode ser trocada com `TAILSCALE_HTTPS_PORT` (443, 8443 ou 10000).
+- Não pode ser combinado com `--no-auth`.
 
-Two pieces, both optional:
+## App instalável e notificações push
 
-1. **Launcher** (`scripts/install-launcher.sh`): overrides the Kiro menu entry for your user (nothing under `/usr` is touched) so Kiro always starts with `--remote-debugging-port=9000`. If Kiro is already open without the port, a desktop notification asks you to close and reopen it. Undo with `scripts/uninstall-launcher.sh`. Reinstall if you move the project.
-2. **Task per project** (`scripts/install-task.sh /path/to/project ...`): creates `.vscode/tasks.json` with a `runOn: folderOpen` task that runs `scripts/start-bridge.sh` in Kiro's integrated terminal, QR code included. The terminal closes with Kiro, which stops the bridge. If a bridge is already running (another Kiro window), the task exits without starting a second one. On first open, Kiro asks to allow automatic tasks. Accept once.
+Com a URL HTTPS do Tailscale aberta no celular, adicione o app à tela inicial para usá-lo como aplicativo. Depois, toque no **sino** na barra superior para receber uma notificação quando o agente do Kiro terminar uma tarefa. A notificação não é enviada enquanto o app está aberto na tela e funciona com o app fechado e o celular bloqueado.
 
-**Stuck on "Waiting for Kiro..." (Linux/GNOME):** Kiro starts a `dconf watch /system/proxy/` child that inherits the debugging-port socket and survives when Kiro closes. It keeps port 9000 bound without answering, so the next Kiro cannot open it. The launcher removes this orphan before opening Kiro and after Kiro closes (it never touches the `dconf` of a running Kiro, nor other programs on the port). If you open Kiro another way, `start-bridge.sh` detects it, removes the orphan and tells you to reopen Kiro. Manual fix: `pkill -f "^dconf watch /system/proxy/"` with Kiro closed.
+- Requer HTTPS (use `--tailscale`) e internet no computador: as notificações passam pelo serviço de push do navegador (FCM, Apple ou Mozilla), com o texto curto criptografado.
+- **Android (Chrome)**: abra a URL do Tailscale, toque no sino e permita.
+- **iPhone (iOS 16.4+)**: push só funciona no app instalado, que tem cookies próprios. Abra a URL no Safari **sem** o QR code, toque em Compartilhar > Adicionar à Tela de Início, abra o app pelo ícone, digite o código de acesso e toque no sino.
+- Chaves VAPID e assinaturas ficam em `~/.config/kiro-mobile-bridge/push.json` (permissão `600`; outro diretório com `KMB_CONFIG_DIR`). As assinaturas sobrevivem a reinicializações e o servidor só envia para serviços de push conhecidos.
+- `--no-push` desativa as notificações. `KMB_IDLE_CONFIRM_MS` muda o tempo de confirmação de ociosidade (padrão: 3 s).
 
-`start-bridge.sh` accepts `KMB_ARGS` (default `--tailscale`; use `""` for LAN only) and `KMB_PORT` (default 3000).
+## Dispositivos pareados
 
-#### Notifications when the agent finishes (fork addition)
-
-Tap the bell in the top bar to get a push notification when a Kiro agent finishes a task (the "Working" bar disappears for 3 seconds). The notification is skipped while the app is open on screen. It works with the app closed and the phone locked.
-
-- Requires HTTPS: use `--tailscale`. The computer needs internet access (notifications go through the browser's push service: FCM, Apple or Mozilla; only the short notification text, encrypted).
-- **Android (Chrome):** open the Tailscale URL, tap the bell, allow.
-- **iPhone (iOS 16.4+):** push only works in the installed app, and the installed app has its own cookies. Open the URL in Safari *without* the QR code, tap Share > Add to Home Screen, open the app from the icon, type the access code, then tap the bell.
-- VAPID keys and subscriptions are stored in `~/.config/kiro-mobile-bridge/push.json` (mode 600, override with `KMB_CONFIG_DIR`). Subscriptions survive restarts; the server only sends to known push services.
-- `--no-push` disables it. `KMB_IDLE_CONFIRM_MS` changes the 3 s confirmation delay.
-- The session cookie uses `SameSite=Lax` so opening the app from a notification or the home-screen icon keeps you logged in (see Paired devices below).
-
-#### Paired devices (fork addition)
-
-With `--tailscale`, entering the access code once **pairs** the device: it stays logged in across bridge and Kiro restarts, so the installed app (PWA) opens straight away. The code shown at startup is only needed to pair a new device (one per server start).
+No modo `--tailscale`, digitar o código de acesso uma vez **pareia** o aparelho: ele continua logado entre reinicializações da ponte e do Kiro, e o app instalado abre direto. O código exibido na inicialização só é necessário para parear um aparelho novo (um por inicialização do servidor).
 
 ```bash
-node src/server.js --devices          # list: id, name, paired at, last used
-node src/server.js --revoke <id>      # remove one device (applies within 1 s if the bridge is running)
-node src/server.js --revoke-all       # remove all
+node src/server.js --devices          # lista: id, nome, pareado em, último uso
+node src/server.js --revoke <id>      # remove um aparelho (vale em até 1 s com a ponte rodando)
+node src/server.js --revoke-all       # remove todos
 ```
 
-- Stored in `~/.config/kiro-mobile-bridge/devices.json` (mode 600). Only a SHA-256 hash of each token is saved.
-- No expiry; the cookie (`HttpOnly`, `Secure`, `SameSite=Lax`) is renewed while the device is used. Up to 10 devices; pairing an 11th removes the least recently used.
-- LAN mode (no `--tailscale`, plain HTTP) keeps the original behavior: login lasts until the server restarts, nothing is written to disk.
-- Revoking a device does not remove its push subscription; disable notifications on the phone (bell icon) if needed.
+- Guardados em `~/.config/kiro-mobile-bridge/devices.json` (permissão `600`), apenas com o hash SHA-256 de cada token.
+- Sem expiração: o cookie (`HttpOnly`, `Secure`, `SameSite=Lax`) é renovado com o uso. Limite de 10 aparelhos; parear o 11º remove o menos usado recentemente.
+- Revogar um aparelho não remove a assinatura push dele; se precisar, desative as notificações no celular (ícone do sino).
 
-#### Disable Authentication
+## Inicialização automática no Linux
 
-For trusted environments where you want the original no-auth experience:
+Duas peças opcionais, ambas no diretório do usuário (nada em `/usr` é alterado):
 
-```bash
-npx kiro-mobile-bridge --no-auth
-```
+1. **Launcher** (`scripts/install-launcher.sh`): sobrescreve a entrada de menu do Kiro para o seu usuário, de modo que o Kiro sempre abra com `--remote-debugging-port=9000`. Se o Kiro já estiver aberto sem a porta, uma notificação da área de trabalho pede para fechar e reabrir. Desfaça com `scripts/uninstall-launcher.sh` e reinstale se mover o projeto de lugar.
+2. **Task por projeto** (`scripts/install-task.sh /caminho/do/projeto ...`): cria `.vscode/tasks.json` com uma task `runOn: folderOpen` que roda `scripts/start-bridge.sh` no terminal integrado do Kiro, com QR code. O terminal fecha junto com o Kiro, o que para a ponte. Se já houver uma ponte rodando (outra janela do Kiro), a task sai sem subir uma segunda. Na primeira abertura, o Kiro pede permissão para tasks automáticas: aceite uma vez.
 
+`start-bridge.sh` aceita `KMB_ARGS` (padrão `--tailscale`; use `""` para só rede local) e `KMB_PORT` (padrão 3000).
 
-#### How It Works
+## Opções e variáveis
 
-```
-┌─────────────────┐     CDP      ┌─────────────────┐
-│   Kiro IDE      │◄────────────►│  Bridge Server  │
-│ (port 9000-9003)│              │   (port 3000)   │
-└─────────────────┘              └────────┬────────┘
-                                          │
-                                   HTTP + WebSocket
-                                          │
-                                 ┌────────▼────────┐
-                                 │  Mobile Client  │
-                                 │   (browser)     │
-                                 └─────────────────┘
-```
+| Opção / variável | Efeito |
+|---|---|
+| `--tailscale` | Publica via Tailscale Serve em HTTPS (acesso de fora de casa) |
+| `--no-qr` | Não imprime o QR code no terminal |
+| `--no-push` | Desativa as notificações push |
+| `--no-auth` | Desativa a autenticação (só em ambiente confiável; não combina com `--tailscale`) |
+| `--devices` / `--revoke <id>` / `--revoke-all` | Gerencia dispositivos pareados |
+| `PORT` | Porta do servidor (padrão 3000) |
+| `TAILSCALE_HTTPS_PORT` | Porta HTTPS do Tailscale Serve (443, 8443 ou 10000) |
+| `KMB_CONFIG_DIR` | Diretório de configuração persistente |
+| `KMB_IDLE_CONFIRM_MS` | Tempo de confirmação de ociosidade para notificar (padrão 3000) |
+| `KMB_ARGS` / `KMB_PORT` | Argumentos e porta usados por `scripts/start-bridge.sh` |
 
-1. **Discovery**: Server scans ports 9000-9003, 9222, 9229 for Kiro instances (adaptive: 10s → 30s when stable)
-2. **Connection**: Connects to Kiro via CDP WebSocket
-3. **Snapshots**: Captures chat, editor, and tasks with adaptive polling (1s active → 3s idle)
-4. **Messages**: Injects text into Kiro's chat input via CDP
+## Segurança
 
-## Troubleshooting
+- Um **código de 6 dígitos** é gerado a cada inicialização e exibido no terminal. Ele é de **uso único**: pareia um aparelho e é consumido.
+- Tentativas erradas têm limite e bloqueio temporário (rate limiting/lockout).
+- A sessão usa cookie **`HttpOnly`** — o token não fica exposto ao JavaScript da página. No modo Tailscale, o cookie também é `Secure` e `SameSite=Lax`.
+- Tokens de dispositivos pareados são guardados apenas como **hash SHA-256**, em arquivo com permissão `600`.
+- No modo rede local (HTTP puro), o login dura só até o servidor reiniciar e nada é gravado em disco.
+- `--no-auth` desativa a autenticação para ambientes totalmente confiáveis. Não exponha a ponte à internet sem o Tailscale (ou equivalente) na frente.
 
-#### "No sessions available"
+## Solução de problemas
 
-- Make sure Kiro is running with `--remote-debugging-port=9000`
-- Check that Kiro has a chat/agent session open
-- Wait a few seconds for discovery 
+### "No sessions available" / nenhuma sessão disponível
 
-#### Can't connect from phone
+- Confirme que o Kiro está rodando com `--remote-debugging-port=9000`.
+- Verifique se há uma sessão de chat/agente aberta no Kiro.
+- Aguarde alguns segundos para a descoberta.
 
-- Ensure phone and computer are on the **same network**
-- Check your firewall allows connections on port 3000
-- Try the IP address shown in the server output (not `localhost`)
+### Travado em "Waiting for Kiro..." (Linux/GNOME)
 
-#### Windows: Works on your computer but not on mobile, even on same WiFi.
+O Kiro inicia um processo filho `dconf watch /system/proxy/` que herda o socket da porta de depuração e sobrevive ao fechamento do Kiro. Ele mantém a porta 9000 ocupada sem responder, e o próximo Kiro não consegue abri-la. O launcher remove esse órfão antes de abrir o Kiro e depois que ele fecha (sem tocar no `dconf` de um Kiro em execução nem em outros programas na porta). Se você abrir o Kiro por outro caminho, o `start-bridge.sh` detecta, remove o órfão e avisa para reabrir o Kiro. Correção manual, com o Kiro fechado: `pkill -f "^dconf watch /system/proxy/"`.
 
-**Root Cause:** Node.js firewall rule only allows **Public** networks by default. If your network is set to **Private**, mobile devices can't connect.
+### Não conecta pelo celular
 
-**Quick Fix - Option 1: Change Network to Public (Easiest)**
-1. Open **Settings** → **Network & Internet**
-2. Click your connection (WiFi or Ethernet)
-3. Under "Network profile type", select **Public network (Recommended)**
-4. Try accessing from mobile again
+- No modo rede local, celular e computador precisam estar na **mesma rede**.
+- Verifique se o firewall libera a porta 3000.
+- Use o IP exibido na saída do servidor (não `localhost`).
 
-**Quick Fix - Option 2: Update Firewall Rule (Better for home networks)**
+### Windows: funciona no computador, mas não no celular (mesmo Wi-Fi)
 
-Run this command **as Administrator** (Win + X → Terminal Admin):
+**Causa:** a regra de firewall do Node.js permite apenas redes **Públicas** por padrão. Se a sua rede estiver como **Privada**, o celular não conecta.
+
+**Opção 1 — mudar a rede para Pública (mais fácil):** Configurações → Rede e Internet → clique na sua conexão → em "Tipo de perfil de rede", selecione **Rede pública**.
+
+**Opção 2 — ajustar a regra do firewall (melhor para rede doméstica):** rode como Administrador:
+
 ```cmd
 netsh advfirewall firewall set rule name="Node.js JavaScript Runtime" new profile=private,public
 ```
 
-#### Linux: Firewall blocking connections
-
-If you're on Linux and can't connect from your phone, your firewall may be blocking port 3000. Allow it with:
+### Linux: firewall bloqueando
 
 ```bash
-# UFW (Ubuntu, Arch, etc.)
+# UFW (Ubuntu, Arch etc.)
 sudo ufw allow 3000/tcp
 
-# Or with iptables directly
+# Ou com iptables
 sudo iptables -A INPUT -p tcp --dport 3000 -j ACCEPT
 ```
 
-## Security Notes
+## Créditos e licença
 
-#### OTP Authentication
-- A **6-digit access code** is generated on each server startup and displayed in the terminal
-- The code is **single-use** — once a device authenticates, the code is consumed and all other devices are immediately locked out
-- New devices opening the login page during lockout or after the code is consumed will see a locked UI immediately
-- Sessions use **HttpOnly cookies** — tokens are not exposed to client-side JavaScript
-- Use `--no-auth` to disable authentication for fully trusted environments
+- **Projeto original:** [4regab/kiro-mobile-bridge](https://github.com/4regab/kiro-mobile-bridge), de **James Gabriele ([@4regab](https://github.com/4regab))** — a base, a interface, a conexão via CDP e a autenticação por código são dele.
+- **Este fork:** mantido por **Pablo Moreira Santos ([@Pablo-M-Santos](https://github.com/Pablo-M-Santos))**, com as melhorias listadas em [Quem fez o quê](#quem-fez-o-quê): Tailscale, QR code, PWA, notificações push, dispositivos pareados, inicialização automática no Linux e ajustes de desempenho/sessão.
 
-## License
-
-MIT
+Licença **MIT** — veja o arquivo [LICENSE](LICENSE), que mantém o copyright do autor original.
