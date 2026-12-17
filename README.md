@@ -73,6 +73,54 @@ Enter this code on your device to connect.
 
 > **Note:** The access code is single-use — only one device can authenticate per server session. Restart the server to generate a new code.
 
+#### QR code and remote access (fork additions)
+
+- **QR code (default):** the terminal prints a QR code with the URL and access code. Scan it with the phone camera to log in without typing. Use `--no-qr` to hide it.
+- **Tailscale (`--tailscale`):** the server listens only on `127.0.0.1` and is published with `tailscale serve` as `https://<machine>.<tailnet>.ts.net:8443`, reachable from any network where the phone runs Tailscale. The session cookie gets the `Secure` flag. Cannot be combined with `--no-auth`. The serve config exists only while the bridge runs.
+  - One-time setup: enable HTTPS/Serve for your tailnet (the bridge prints the link if it is missing) and install Tailscale on the phone.
+  - Change the HTTPS port with `TAILSCALE_HTTPS_PORT` (443, 8443 or 10000).
+
+```bash
+npx kiro-mobile-bridge --tailscale
+```
+
+#### Auto-start with Kiro (Linux, fork addition)
+
+Two pieces, both optional:
+
+1. **Launcher** (`scripts/install-launcher.sh`): overrides the Kiro menu entry for your user (nothing under `/usr` is touched) so Kiro always starts with `--remote-debugging-port=9000`. If Kiro is already open without the port, a desktop notification asks you to close and reopen it. Undo with `scripts/uninstall-launcher.sh`. Reinstall if you move the project.
+2. **Task per project** (`scripts/install-task.sh /path/to/project ...`): creates `.vscode/tasks.json` with a `runOn: folderOpen` task that runs `scripts/start-bridge.sh` in Kiro's integrated terminal, QR code included. The terminal closes with Kiro, which stops the bridge. If a bridge is already running (another Kiro window), the task exits without starting a second one. On first open, Kiro asks to allow automatic tasks. Accept once.
+
+**Stuck on "Waiting for Kiro..." (Linux/GNOME):** Kiro starts a `dconf watch /system/proxy/` child that inherits the debugging-port socket and survives when Kiro closes. It keeps port 9000 bound without answering, so the next Kiro cannot open it. The launcher removes this orphan before opening Kiro and after Kiro closes (it never touches the `dconf` of a running Kiro, nor other programs on the port). If you open Kiro another way, `start-bridge.sh` detects it, removes the orphan and tells you to reopen Kiro. Manual fix: `pkill -f "^dconf watch /system/proxy/"` with Kiro closed.
+
+`start-bridge.sh` accepts `KMB_ARGS` (default `--tailscale`; use `""` for LAN only) and `KMB_PORT` (default 3000).
+
+#### Notifications when the agent finishes (fork addition)
+
+Tap the bell in the top bar to get a push notification when a Kiro agent finishes a task (the "Working" bar disappears for 3 seconds). The notification is skipped while the app is open on screen. It works with the app closed and the phone locked.
+
+- Requires HTTPS: use `--tailscale`. The computer needs internet access (notifications go through the browser's push service: FCM, Apple or Mozilla; only the short notification text, encrypted).
+- **Android (Chrome):** open the Tailscale URL, tap the bell, allow.
+- **iPhone (iOS 16.4+):** push only works in the installed app, and the installed app has its own cookies. Open the URL in Safari *without* the QR code, tap Share > Add to Home Screen, open the app from the icon, type the access code, then tap the bell.
+- VAPID keys and subscriptions are stored in `~/.config/kiro-mobile-bridge/push.json` (mode 600, override with `KMB_CONFIG_DIR`). Subscriptions survive restarts; the server only sends to known push services.
+- `--no-push` disables it. `KMB_IDLE_CONFIRM_MS` changes the 3 s confirmation delay.
+- The session cookie uses `SameSite=Lax` so opening the app from a notification or the home-screen icon keeps you logged in (see Paired devices below).
+
+#### Paired devices (fork addition)
+
+With `--tailscale`, entering the access code once **pairs** the device: it stays logged in across bridge and Kiro restarts, so the installed app (PWA) opens straight away. The code shown at startup is only needed to pair a new device (one per server start).
+
+```bash
+node src/server.js --devices          # list: id, name, paired at, last used
+node src/server.js --revoke <id>      # remove one device (applies within 1 s if the bridge is running)
+node src/server.js --revoke-all       # remove all
+```
+
+- Stored in `~/.config/kiro-mobile-bridge/devices.json` (mode 600). Only a SHA-256 hash of each token is saved.
+- No expiry; the cookie (`HttpOnly`, `Secure`, `SameSite=Lax`) is renewed while the device is used. Up to 10 devices; pairing an 11th removes the least recently used.
+- LAN mode (no `--tailscale`, plain HTTP) keeps the original behavior: login lasts until the server restarts, nothing is written to disk.
+- Revoking a device does not remove its push subscription; disable notifications on the phone (bell icon) if needed.
+
 #### Disable Authentication
 
 For trusted environments where you want the original no-auth experience:
