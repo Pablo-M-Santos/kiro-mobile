@@ -1,25 +1,52 @@
 /**
  * OTP Authentication Middleware
- * Generates a single-use 6-digit OTP on server startup.
- * After successful verification, issues an HttpOnly session cookie.
- * Single-device only — no regeneration until server restart.
+ * Generates a single-use 6-digit OTP on server startup. Entering it pairs one device:
+ * the device gets an HttpOnly cookie with a random token registered in services/devices.js.
+ * In persistent mode (HTTPS), paired devices keep access across server restarts;
+ * the code is only needed to pair a new device.
  * 
  * NOTE: crypto.randomInt is used for OTP generation (cryptographically secure).
  * crypto.randomBytes is used for session tokens (cryptographically secure).
  */
 import crypto from 'crypto';
 import { OTP_MAX_ATTEMPTS, OTP_LOCKOUT_MS } from '../utils/constants.js';
+import { createDevice, findByToken } from '../services/devices.js';
 
 // =============================================================================
 // State
 // =============================================================================
 
-/** @type {{ otp: string, consumed: boolean, sessionToken: string|null }} */
+/** @type {{ otp: string, consumed: boolean }} */
 const authState = {
   otp: '',
-  consumed: false,
-  sessionToken: null
+  consumed: false
 };
+
+/** Cookie settings, configured by the server (Secure only over HTTPS) */
+const cookieConfig = { secure: false, maxAge: 30 * 24 * 60 * 60 * 1000 };
+
+/**
+ * @param {{ secure: boolean, maxAge: number }} options
+ */
+export function configureSessionCookie(options) {
+  Object.assign(cookieConfig, options);
+}
+
+/**
+ * Set (or refresh) the session cookie.
+ * SameSite=Lax so opening the app from a notification or the home-screen icon sends it.
+ * @param {import('express').Response} res
+ * @param {string} token
+ */
+export function setSessionCookie(res, token) {
+  res.cookie('kmb_session', token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: cookieConfig.secure,
+    maxAge: cookieConfig.maxAge,
+    path: '/'
+  });
+}
 
 /** @type {{ attempts: number, lockedUntil: number }} */
 const rateLimitState = {
@@ -44,7 +71,6 @@ export function generateOTP() {
   const code = crypto.randomInt(100000, 999999 + 1);
   authState.otp = String(code);
   authState.consumed = false;
-  authState.sessionToken = null;
   rateLimitState.attempts = 0;
   rateLimitState.lockedUntil = 0;
   return authState.otp;
@@ -80,9 +106,10 @@ export function isAuthEnabled() {
  * OTP is single-use — once consumed, further attempts are rejected.
  * 
  * @param {string} code - The 6-digit OTP to verify
- * @returns {{ success: boolean, token?: string, error?: string, retryAfter?: number }}
+ * @param {string} [userAgent] - Used to label the paired device
+ * @returns {{ success: boolean, token?: string, device?: object, error?: string, retryAfter?: number }}
  */
-export function verifyOTP(code) {
+export function verifyOTP(code, userAgent) {
   const now = Date.now();
 
   // Check rate limit lockout
@@ -154,12 +181,12 @@ export function verifyOTP(code) {
     };
   }
 
-  // Success — mark consumed, generate session token
+  // Success — mark consumed, pair this device
   authState.consumed = true;
-  authState.sessionToken = crypto.randomBytes(32).toString('hex');
   rateLimitState.attempts = 0;
+  const { token, device } = createDevice(userAgent);
 
-  return { success: true, token: authState.sessionToken };
+  return { success: true, token, device };
 }
 
 /**
@@ -175,19 +202,13 @@ export function getRateLimitStatus() {
 }
 
 /**
- * Validate a session token
+ * Validate a session token against the paired devices.
+ * Lookup is by SHA-256 hash, so response time does not depend on how much of the token matches.
  * @param {string} token - Session token to validate
  * @returns {boolean}
  */
 export function validateSession(token) {
-  if (!token || typeof token !== 'string') return false;
-  if (!authState.sessionToken) return false;
-
-  // Timing-safe comparison
-  const tokenBuffer = Buffer.from(token);
-  const sessionBuffer = Buffer.from(authState.sessionToken);
-  if (tokenBuffer.length !== sessionBuffer.length) return false;
-  return crypto.timingSafeEqual(tokenBuffer, sessionBuffer);
+  return findByToken(token) !== null;
 }
 
 // =============================================================================
@@ -199,7 +220,7 @@ export function validateSession(token) {
  * @param {string} cookieHeader - Raw Cookie header value
  * @returns {string|null}
  */
-function parseSessionCookie(cookieHeader) {
+export function parseSessionCookie(cookieHeader) {
   if (!cookieHeader || typeof cookieHeader !== 'string') return null;
   const match = cookieHeader.match(/(?:^|;\s*)kmb_session=([a-f0-9]{64})(?:;|$)/);
   return match ? match[1] : null;
@@ -210,7 +231,11 @@ function parseSessionCookie(cookieHeader) {
 // =============================================================================
 
 /** Routes that bypass authentication */
-const PUBLIC_PATHS = new Set(['/auth/login', '/auth/verify', '/auth/status']);
+const PUBLIC_PATHS = new Set([
+  '/auth/login', '/auth/verify', '/auth/status',
+  // PWA assets: static, no user data. Browsers fetch them without following login redirects.
+  '/sw.js', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png'
+]);
 
 /**
  * Express authentication middleware
@@ -226,8 +251,11 @@ export function authMiddleware(req, res, next) {
 
   // Parse session token from cookie
   const token = parseSessionCookie(req.headers.cookie);
+  const found = token ? findByToken(token) : null;
 
-  if (token && validateSession(token)) {
+  if (found) {
+    // Re-issue the cookie now and then so it never reaches its browser expiry while in use
+    if (found.touched) setSessionCookie(res, token);
     return next();
   }
 
@@ -289,6 +317,8 @@ export function getLoginPageHTML() {
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>Kiro Mobile Bridge — Access Code</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
     html, body {
@@ -359,17 +389,28 @@ export function getLoginPageHTML() {
     const errorMsg = document.getElementById('errorMsg');
     let submitting = false;
 
+    // QR code flow: ?code=123456 fills the inputs and submits automatically.
+    // The code is removed from the address bar right away so it stays out of history.
+    const urlCode = (new URLSearchParams(location.search).get('code') || '').replace(/\\D/g, '');
+    if (location.search) history.replaceState(null, '', location.pathname);
+
     // Check lockout status on page load (covers new devices opening during lockout)
     (async () => {
       try {
         const res = await fetch('/auth/status');
         const data = await res.json();
-        if (data.consumed) {
+        if (data.authenticated) {
+          // Already paired (e.g. opened from the home-screen icon after a restart)
+          location.replace('/');
+        } else if (data.consumed) {
           // OTP already used by another device
           showError('Access code already used. Restart the server for a new code.');
           inputs.forEach(i => { i.disabled = true; });
         } else if (data.locked && data.retryAfter > 0) {
           startLockoutCountdown(data.retryAfter);
+        } else if (urlCode.length === 6) {
+          urlCode.split('').forEach((d, i) => { inputs[i].value = d; });
+          submitOTP();
         } else {
           inputs[0].focus();
         }
