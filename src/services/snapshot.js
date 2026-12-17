@@ -533,3 +533,35 @@ export async function captureEditor(cdp) {
     return null;
   }
 }
+
+/**
+ * Detect whether the Kiro agent in this webview is working.
+ * Two independent signals from Kiro's chat UI:
+ *  - the "Working" bar (.agent-interaction-panel-bottom-bar .thinking-text)
+ *  - the send button switches to "Interrupt and send" while a task runs
+ * @param {CDPConnection} cdp - CDP connection
+ * @returns {Promise<{ available: boolean, busy: boolean }>} available=false when this webview has no chat
+ */
+export async function captureAgentState(cdp) {
+  if (!cdp.rootContextId) return { available: false, busy: false };
+  const script = `(function() {
+    let doc = document;
+    const frame = document.getElementById('active-frame');
+    if (frame && frame.contentDocument) doc = frame.contentDocument;
+    const submit = doc.querySelector('button[data-variant="submit"]');
+    if (!submit) return { available: false, busy: false };
+    const working = !!doc.querySelector('.agent-interaction-panel-bottom-bar .thinking-text');
+    const interrupt = /^interrupt/i.test(submit.getAttribute('title') || '');
+    return { available: true, busy: working || interrupt };
+  })()`;
+  try {
+    const result = await cdp.call('Runtime.evaluate', {
+      expression: script,
+      contextId: cdp.rootContextId,
+      returnByValue: true
+    });
+    return result.result?.value || { available: false, busy: false };
+  } catch {
+    return { available: false, busy: false };
+  }
+}
