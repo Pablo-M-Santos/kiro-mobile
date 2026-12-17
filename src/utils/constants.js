@@ -100,7 +100,7 @@ export const DISCOVERY_INTERVAL_STABLE = 30000;  // 30 seconds when stable
  * Snapshot polling intervals
  */
 export const SNAPSHOT_INTERVAL_ACTIVE = 200;     // 200ms when active (very fast updates)
-export const SNAPSHOT_INTERVAL_IDLE = 800;       // 800ms when idle
+export const SNAPSHOT_INTERVAL_IDLE = 400;       // 400ms when idle (a capture takes ~40ms)
 export const SNAPSHOT_IDLE_THRESHOLD = 3000;     // 3 seconds before considered idle
 
 /**
