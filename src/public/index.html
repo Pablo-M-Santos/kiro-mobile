@@ -3,7 +3,7 @@
 
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <meta name="theme-color" content="#1e1e1e">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -38,6 +38,8 @@
       flex-direction: column;
       height: 100%;
       height: 100dvh;
+      /* viewport-fit=cover: keep the input above the iPhone home indicator */
+      padding-bottom: env(safe-area-inset-bottom);
     }
 
     /* CRITICAL: Protect codicon font from any overrides */
@@ -56,8 +58,13 @@
       align-items: center;
       background: #1e1e1e;
       border-bottom: 1px solid #3c3c3c;
-      padding: 0 8px;
+      padding: env(safe-area-inset-top) calc(8px + env(safe-area-inset-right)) 0 calc(8px + env(safe-area-inset-left));
       flex-shrink: 0;
+      /* iOS 26+ home-screen apps blur the top of the page (Liquid Glass scroll edge effect).
+         WebKit skips it when an opaque, full-width sticky/fixed box covers the top edge. */
+      position: sticky;
+      top: 0;
+      z-index: 2;
     }
 
     .status {
@@ -144,6 +151,8 @@
       flex: 1;
       overflow: hidden;
       position: relative;
+      /* Own stacking context: no z-index inside the mirrored content can rise above the nav bar */
+      z-index: 0;
     }
 
     .panel {
